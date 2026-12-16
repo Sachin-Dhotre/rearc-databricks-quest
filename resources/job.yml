@@ -1,0 +1,23 @@
+resources:
+  jobs:
+    dataquest:
+      name: dataquest_end_to_end_job
+      max_concurrent_runs: 1
+      email_notifications:
+        on_failure:
+          - ${var.contact_email}
+      tasks:
+        - task_key: 01_source_ingestion
+          notebook_task:
+            notebook_path: ../ingestion/run_ingestion.ipynb
+            base_parameters:
+              catalog: ${var.catalog}
+              contact_email: ${var.contact_email}
+
+        - task_key: 02_medallion_pipeline
+          depends_on:
+            - task_key: 01_source_ingestion
+          run_if: ALL_SUCCESS
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.medallion.id}
+            full_refresh: false

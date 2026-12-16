@@ -1,0 +1,27 @@
+bundle:
+  name: rearc_dataquest
+
+include:
+  - resources/pipeline.yml
+  - resources/job.yml
+
+variables:
+  catalog:
+    description: Unity Catalog catalog containing raw, ops, bronze, silver and gold.
+  contact_email:
+    description: BLS request contact and job failure recipient. Override for a service identity.
+    default: ${workspace.current_user.userName}
+
+# Deploy the runtime code. Keep development notebooks in Git.
+sync:
+  exclude:
+    - exploration/**
+    - tests/**
+    - setup/**
+    - "**/*.dbpipeline.json"
+
+targets:
+  dev:
+    default: true
+    variables:
+      catalog: dataquest_dev

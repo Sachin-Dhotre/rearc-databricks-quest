@@ -1,0 +1,13 @@
+resources:
+  pipelines:
+    medallion:
+      name: dataquest_medallion_pipeline
+      catalog: ${var.catalog}
+      schema: bronze
+      configuration:
+        dataquest.catalog: ${var.catalog}
+      serverless: true
+      continuous: false
+      libraries:
+        - glob:
+            include: ../pipelines/dataquest_medallion_pipeline/transformations/**

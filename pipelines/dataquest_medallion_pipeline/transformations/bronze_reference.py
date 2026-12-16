@@ -1,7 +1,7 @@
 from pyspark import pipelines as dp
 from pyspark.sql import functions as F
 
-CATALOG = spark.conf.get("dataquest.catalog", "dataquest_dev")
+CATALOG = spark.conf.get("dataquest.catalog")
 VOLUME_PATH = f"/Volumes/{CATALOG}/raw/landing/bls/"
 
 REFERENCES = {
@@ -21,7 +21,7 @@ def register_reference(name, columns):
     key = fields[0].lower()
 
     @dp.table(
-        name=f"bls_{name}",
+        name=f"{CATALOG}.bronze.bls_{name}",
         comment=f"BLS {name} reference data with source lineage"
     )
     @dp.expect_all_or_fail({

@@ -1,13 +1,13 @@
 from pyspark import pipelines as dp
 from pyspark.sql import functions as F
 
-CATALOG = spark.conf.get("dataquest.catalog", "dataquest_dev")
+CATALOG = spark.conf.get("dataquest.catalog")
 
 VOLUME_PATH = f"/Volumes/{CATALOG}/raw/landing"
 
 
 @dp.table(
-    name="bls_observations",
+    name=f"{CATALOG}.bronze.bls_observations",
     comment="Historical BLS observations with source file lineage"
 )
 @dp.expect_all_or_fail({
@@ -47,7 +47,7 @@ def bls_observations():
 
 
 @dp.table(
-    name="bls_series",
+    name=f"{CATALOG}.bronze.bls_series",
     comment="BLS series definitions, measurement metadata and historical coverage"
 )
 @dp.expect_all_or_fail({
@@ -96,7 +96,7 @@ def bls_series():
 
 
 @dp.table(
-    name="population",
+    name=f"{CATALOG}.bronze.population",
     comment="US annual population observations from Data USA API"
 )
 @dp.expect_all_or_fail({

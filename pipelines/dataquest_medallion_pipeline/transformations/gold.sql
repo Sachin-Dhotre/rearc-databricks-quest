@@ -9,7 +9,7 @@
 -- ============================================================
 
 CREATE OR REFRESH MATERIALIZED VIEW
-    dataquest_dev.gold.population_statistics
+    ${dataquest.catalog}.gold.population_statistics
 (
     CONSTRAINT complete_years
     EXPECT (year_count = 6 AND record_count = 6)
@@ -24,7 +24,7 @@ SELECT
     COUNT(*) AS record_count,
     ROUND(AVG(population), 2) AS mean_population,
     ROUND(STDDEV_POP(population), 2) AS stddev_population
-FROM dataquest_dev.silver.fact_population
+FROM ${dataquest.catalog}.silver.fact_population
 WHERE nation_id = '01000US'
   AND year BETWEEN 2013 AND 2018;
 
@@ -34,7 +34,7 @@ WHERE nation_id = '01000US'
 -- ============================================================
 
 CREATE OR REFRESH MATERIALIZED VIEW
-    dataquest_dev.gold.best_year_by_series
+    ${dataquest.catalog}.gold.best_year_by_series
 (
     CONSTRAINT valid_series
     EXPECT (series_id IS NOT NULL)
@@ -49,8 +49,8 @@ WITH yearly_totals AS (
         f.year,
         SUM(f.value) AS annual_sum,
         COUNT(DISTINCT f.period) AS quarter_count
-    FROM dataquest_dev.silver.fact_bls_observations f
-    INNER JOIN dataquest_dev.silver.dim_period p
+    FROM ${dataquest.catalog}.silver.fact_bls_observations f
+    INNER JOIN ${dataquest.catalog}.silver.dim_period p
         ON f.period = p.period
     WHERE p.is_quarterly = TRUE
     GROUP BY
@@ -85,7 +85,7 @@ SELECT
         WHEN r.quarter_count = 4 THEN 'COMPLETE_YEAR'
         ELSE 'PARTIAL_YEAR'
     END AS data_status
-FROM dataquest_dev.silver.dim_series s
+FROM ${dataquest.catalog}.silver.dim_series s
 LEFT JOIN ranked_years r
     ON s.series_id = r.series_id
     AND r.year_rank = 1;
@@ -96,7 +96,7 @@ LEFT JOIN ranked_years r
 -- ============================================================
 
 CREATE OR REFRESH MATERIALIZED VIEW
-    dataquest_dev.gold.manufacturing_hours_population
+    ${dataquest.catalog}.gold.manufacturing_hours_population
 (
     CONSTRAINT valid_year
     EXPECT (year IS NOT NULL)
@@ -112,12 +112,12 @@ SELECT
     f.period,
     f.value AS hours_worked_pct_change,
     p.population
-FROM dataquest_dev.silver.fact_bls_observations f
+FROM ${dataquest.catalog}.silver.fact_bls_observations f
 
-INNER JOIN dataquest_dev.silver.dim_series s
+INNER JOIN ${dataquest.catalog}.silver.dim_series s
     ON f.series_id = s.series_id
 
-LEFT JOIN dataquest_dev.silver.fact_population p
+LEFT JOIN ${dataquest.catalog}.silver.fact_population p
     ON f.year = p.year
     AND p.nation_id = '01000US'
 

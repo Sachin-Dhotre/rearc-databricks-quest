@@ -1,7 +1,7 @@
 from pyspark import pipelines as dp
 from pyspark.sql import functions as F
 
-CATALOG = spark.conf.get("dataquest.catalog", "dataquest_dev")
+CATALOG = spark.conf.get("dataquest.catalog")
 
 
 def active_snapshot(table_name, source_system):

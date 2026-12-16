@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Databricks workspace-managed assets
+*.dbpipeline.json
+
+# Databricks local deployment state
+.databricks/
+
+# macOS system files
+.DS_Store

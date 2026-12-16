@@ -1,5 +1,5 @@
 from pyspark import pipelines as dp
-from pyspark.sql import functions as F
+from pyspark.sql import Window, functions as F
 
 CATALOG = spark.conf.get("dataquest.catalog")
 
@@ -103,7 +103,6 @@ def validated_series_snapshot():
     return stats
 
 
-
 @dp.temporary_view(name="series_cdc_source")
 def series_cdc_source():
     return (
@@ -129,8 +128,6 @@ dp.create_auto_cdc_from_snapshot_flow(
     keys=["series_id"],
     stored_as_scd_type=1
 )
-
-
 
 
 @dp.materialized_view(
@@ -171,19 +168,21 @@ def dim_footnote():
     )
 
 
-
-@dp.materialized_view(
-    name=f"{CATALOG}.silver.fact_bls_observations",
-    comment="Cleaned BLS productivity observations by series, year and period"
-)
+@dp.temporary_view(name="checked_bls_observations")
 @dp.expect_all_or_fail({
-    "valid_series_id": "series_id IS NOT NULL AND series_id <> ''",
-    "valid_year": "year IS NOT NULL AND year >= 1900",
-    "valid_period": "period IN ('Q01','Q02','Q03','Q04','Q05')",
-    "valid_value": "value IS NOT NULL"
+    "unique_observation": "key_count = 1",
+    "known_series": "matched_series IS NOT NULL",
+    "known_period": "matched_period IS NOT NULL"
 })
-def fact_bls_observations():
-
+def checked_bls_observations():
+    # Left joins preserve unknown codes so expectations can reject them.
+    series = spark.table(f"{CATALOG}.silver.dim_series").select(
+        F.col("series_id").alias("matched_series")
+    )
+    periods = spark.table(f"{CATALOG}.silver.dim_period").select(
+        F.col("period").alias("matched_period")
+    )
+    key = Window.partitionBy("series_id", "year", "period")
     return (
         active_snapshot("bls_observations", "BLS")
         .select(
@@ -198,22 +197,32 @@ def fact_bls_observations():
             "content_hash",
             "ingestion_timestamp"
         )
+        .join(series, F.col("series_id") == F.col("matched_series"), "left")
+        .join(periods, F.col("period") == F.col("matched_period"), "left")
+        .withColumn("key_count", F.count("*").over(key))
     )
 
 
-
 @dp.materialized_view(
-    name=f"{CATALOG}.silver.fact_population",
-    comment="Annual population estimates by nation and year from Data USA"
+    name=f"{CATALOG}.silver.fact_bls_observations",
+    comment="Cleaned BLS productivity observations by series, year and period"
 )
 @dp.expect_all_or_fail({
-    "valid_nation_id": "nation_id IS NOT NULL AND nation_id <> ''",
-    "valid_nation": "nation IS NOT NULL AND nation <> ''",
+    "valid_series_id": "series_id IS NOT NULL AND series_id <> ''",
     "valid_year": "year IS NOT NULL AND year >= 1900",
-    "valid_population": "population IS NOT NULL AND population > 0"
+    "valid_period": "period IN ('Q01','Q02','Q03','Q04','Q05')",
+    "valid_value": "value IS NOT NULL"
 })
-def fact_population():
+def fact_bls_observations():
+    return spark.table("checked_bls_observations").drop(
+        "matched_series", "matched_period", "key_count"
+    )
 
+
+@dp.temporary_view(name="checked_population")
+@dp.expect_or_fail("unique_nation_year", "key_count = 1")
+def checked_population():
+    key = Window.partitionBy("nation_id", "year")
     return (
         active_snapshot("population", "DATAUSA")
         .select(
@@ -234,4 +243,19 @@ def fact_population():
             "content_hash",
             "ingestion_timestamp"
         )
+        .withColumn("key_count", F.count("*").over(key))
     )
+
+
+@dp.materialized_view(
+    name=f"{CATALOG}.silver.fact_population",
+    comment="Annual population estimates by nation and year from Data USA"
+)
+@dp.expect_all_or_fail({
+    "valid_nation_id": "nation_id IS NOT NULL AND nation_id <> ''",
+    "valid_nation": "nation IS NOT NULL AND nation <> ''",
+    "valid_year": "year IS NOT NULL AND year >= 1900",
+    "valid_population": "population IS NOT NULL AND population > 0"
+})
+def fact_population():
+    return spark.table("checked_population").drop("key_count")

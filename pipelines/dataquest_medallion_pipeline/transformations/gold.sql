@@ -36,8 +36,8 @@ WHERE nation_id = '01000US'
 CREATE OR REFRESH MATERIALIZED VIEW
     ${dataquest.catalog}.gold.best_year_by_series
 (
-    CONSTRAINT valid_series
-    EXPECT (series_id IS NOT NULL)
+    CONSTRAINT labelled_series
+    EXPECT (series_id IS NOT NULL AND series_title IS NOT NULL AND TRIM(series_title) <> '')
     ON VIOLATION FAIL UPDATE
 )
 COMMENT 'Year with highest quarterly value sum for each BLS series'
@@ -98,8 +98,8 @@ LEFT JOIN ranked_years r
 CREATE OR REFRESH MATERIALIZED VIEW
     ${dataquest.catalog}.gold.manufacturing_hours_population
 (
-    CONSTRAINT valid_year
-    EXPECT (year IS NOT NULL)
+    CONSTRAINT valid_observation
+    EXPECT (year IS NOT NULL AND hours_worked_pct_change IS NOT NULL)
     ON VIOLATION FAIL UPDATE
 )
 COMMENT 'First-quarter manufacturing hours worked percentage change with annual US population'

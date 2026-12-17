@@ -10,21 +10,38 @@ I profiled the [BLS directory](https://download.bls.gov/pub/time.series/pr/) usi
 
 The [Lakeflow job](resources/job.yml) separates network requests from Spark transformations. This keeps downloads and audit writes out of declarative dataset definitions. The second task starts only after ingestion succeeds. The [pipeline](resources/pipeline.yml) manages dependencies across Bronze, Silver and Gold. One concurrent job run limits competing manifest updates.
 
-### Landing and recovery
+### Ingestion challenges and mitigations
 
-- The [ingestion notebook](ingestion/run_ingestion.ipynb) discovers files from the directory listing, including documentation and contact files. A separate required-file check protects the nine BLS inputs the model understands. New files land without a code change. A new analytical format needs a parser before analysts can use it.
-- BLS requests identify a contact in the User-Agent, following the [BLS access policy](https://www.bls.gov/bls/pss.htm). In testing, the ETag request returned HTTP 200 with the full file. Using Last-Modified with If-Modified-Since returned 304 and zero body bytes. The client retries transient errors.
-- The landing path includes the source and SHA-256 hash under `/Volumes/<catalog>/raw/landing`. Changed bytes get a new path. The Delta manifest tracks the active version per source and URL. The audit records run outcomes and bytes downloaded. On an unchanged rerun, all 13 resources were skipped. Data USA can still transfer its JSON body before the hash comparison.
-- If a known URL disappears from the listing, a direct check must confirm HTTP 404 or 410 before deactivation. Access or network failures preserve the prior state. A missing required input blocks the pipeline. I tested deactivation with `pr.contacts` and confirmed that all 12 BLS resources were active again afterward.
-- The [Data USA API](https://datausa.io/about/api/) returns annual US estimates from the Census Bureau's ACS 1-year table B01003. The response had 11 records and matched the reported total. This implementation checks completeness of a single response. A larger paginated feed would need explicit page retrieval.
+The [ingestion notebook](ingestion/run_ingestion.ipynb) validates the contact, operational tables and Volume access before fetching data. It discovers all BLS files, including documentation and contacts. Only the downstream dependency check names the nine files the model requires. New files land automatically, while new formats need an explicit parsing decision.
+
+| Challenge | How the implementation handles it |
+| --- | --- |
+| BLS access restrictions and rate limits | The [HTTP client](ingestion/http_client.py) includes a contact in the User-Agent per the [BLS policy](https://www.bls.gov/bls/pss.htm). GET requests use a 60-second timeout and up to three retries with backoff for 429 and selected 5xx responses. The client respects Retry-After. A 403 requires investigating access. These retries apply to HTTP requests. |
+| Repeated downloads | In my BLS test, the ETag request returned 200 with the full file. Sending If-Modified-Since with the saved Last-Modified value returned 304 and zero body bytes. [BLS ingestion](ingestion/bls_ingestion.py) only sends this condition for an active file that still exists locally. A missing copy triggers a fresh download. |
+| Revisions under the same filename | I compare SHA-256 hashes of downloaded bytes. The [storage helper](ingestion/storage.py) writes to `/Volumes/<catalog>/raw/landing/<source>/<hash>/<filename>` and verifies the saved bytes. Dates are easier to browse, but two revisions can arrive on one day. Hashes distinguish them and let identical content reuse an existing path. The audit preserves timing. |
+| A file disappears from the listing | An empty listing fails discovery. After successful BLS downloads or skips, the notebook checks missing URLs directly. Only 404 or 410 deactivates a resource. Access or network errors preserve its prior state. A failed request or missing required input blocks the pipeline. I tested deactivation with `pr.contacts` and later verified all 12 BLS files were active. |
+| Incomplete population response | [Data USA ingestion](ingestion/population_ingestion.py) rejects empty data or a count that differs from the reported total. The [API](https://datausa.io/about/api/) returned 11 ACS 1-year estimates from Census table B01003. The client fetches the JSON before comparing hashes, so a skipped write can still incur network transfer. |
+
+### What happens on a rerun?
+
+The [Delta manifest](ingestion/manifest.py) keeps one current row per source system and URL. The audit records individual attempts, outcomes and bytes downloaded. On an unchanged rerun, all 13 resources were skipped. For a BLS 304, only `last_checked_at` and `run_id` change in the manifest. The active hash, path and ingestion timestamps stay the same.
+
+A successful download does not prove that Gold refreshed. If the pipeline fails after landing, its failure leaves the committed manifest in place. After fixing the cause, I would repair the failed pipeline task if the inputs are still appropriate. A normal refresh keeps Bronze checkpoints. Rerunning the whole job checks the sources again and can pick up a newer release.
+
+### Why Silver uses the manifest
+
+Auto Loader tracks which paths Bronze has processed. Silver needs to know which version the provider currently publishes. The [Silver model](pipelines/dataquest_medallion_pipeline/transformations/silver.py) filters the manifest by source and active status, then uses a left semi join on filename and hash. A check timestamp or run ID change alone leaves the selected business rows unchanged.
+
+Two examples illustrate why the distinction matters.
+
+- **A quarter disappears.** Suppose a replacement AllData file omits Q03. Ranking Bronze rows by ingestion time within each series, year and period would still give the old Q03 row rank 1. Selecting the active file excludes it. This assumes a complete replacement snapshot. An incremental feed would need explicit update and deletion rules.
+- **An earlier version returns.** If the source changes from A to B and back to A, and the download detects the reversion, the manifest points back to A. With the original path, Bronze rows and checkpoint retained, Silver can reuse A without another Bronze append. The most recent Bronze ingestion timestamp would still point to B.
 
 ### Modeling and quality
 
 **Bronze** uses Auto Loader to read immutable file versions into ten streaming tables. File identity lets downstream logic distinguish revisions. Parsing and key expectations catch malformed inputs early.
 
-**Silver** uses a left semi join on file name and hash against active manifest entries. This selects the current snapshot without duplicating Bronze rows. The distinction matters when a revision replaces an entire file and drops observations.
-
-The [Silver model](pipelines/dataquest_medallion_pipeline/transformations/silver.py) enriches series with sector, measure, duration, worker class and seasonal adjustment. AUTO CDC FROM SNAPSHOT maintains the latest description per series using SCD Type 1. Analysts need the current label for historical observations. A request to reproduce labels as originally published would justify Type 2 history.
+**Silver** enriches series with sector, measure, duration, worker class and seasonal adjustment. AUTO CDC FROM SNAPSHOT maintains the latest description per series using SCD Type 1. Analysts need the current label for historical observations. A request to reproduce labels as originally published would justify Type 2 history.
 
 Period and footnote lookups preserve the meaning of Q05 and the revision flag R. The observation fact uses the BLS key above. The population fact uses nation and year. Checks cover typing, required keys, duplicate keys and reference matches. A failed expectation can stop the affected update. Independent flows may already have completed, so a failed run warrants review before results are distributed.
 
@@ -46,8 +63,11 @@ The analyst group has USE CATALOG, USE SCHEMA on Gold and schema-level SELECT. T
 
 ## What I would change for production
 
-- Monitor freshness, rejected rows and changes in source coverage alongside the job failure email. Recheck the Current versus AllData overlap automatically.
-- Retain raw versions for an agreed replay period and monitor storage growth. At this scale, recomputing a small aggregate is reasonable. I would measure refresh cost before adding more incremental logic.
+- **Catch incomplete snapshots before activation.** A valid checksum can still describe a truncated source file. Compare headers, row counts and series coverage with the previous release. Hold suspicious drops for review before changing the active hash. Recheck Current against AllData and add pagination if the population API starts splitting results.
+- **Detect missed revisions.** If BLS reuses an older modification timestamp, a conditional request can miss changed bytes. Periodically download without the condition and compare hashes, or use a reliable provider version ID or checksum when available.
+- **Bound memory and I/O.** The tested BLS files totaled about 5.9 MB. The current client buffers each response, and storage verification rereads the file. SHA-256 work grows linearly with bytes per pass. For large files, stream chunks into a temporary file while hashing, verify it, then publish under the final hash. This bounds memory while still reading every byte.
+- **Control refresh costs.** An unchanged result can still require downstream computation after a manifest update. Measure refresh costs first. If material, keep routine check timestamps in the audit and update the manifest only when source state changes.
+- **Support exact replay.** Agree on a retention period for raw versions and Bronze history. If a failed run must reproduce the exact inputs, record the complete set of active hashes per run. Monitor freshness and rejected rows alongside job failure alerts.
 - Use a dedicated run identity, environment-specific targets, a monitored contact address and CI checks before promotion. Restrict direct job and pipeline edits to prevent configuration drift.
 
 ## AI usage

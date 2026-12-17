@@ -50,8 +50,14 @@ The analyst group has USE CATALOG, USE SCHEMA on Gold and schema-level SELECT. T
 - Retain raw versions for an agreed replay period and monitor storage growth. At this scale, recomputing a small aggregate is reasonable. I would measure refresh cost before adding more incremental logic.
 - Use a dedicated run identity, environment-specific targets, a monitored contact address and CI checks before promotion. Restrict direct job and pipeline edits to prevent configuration drift.
 
-## AI use and retrospective
+## AI usage
 
-I used ChatGPT and Codex to explain BLS fields, draft Python, SQL, validation notebooks, bundle configuration and documentation, and troubleshoot imports and deployment. I used Genie in the Databricks dashboard editor to draft and refine visualizations. I checked the results against source samples, HTTP responses, rerun counts, SQL and PySpark comparisons, and the job and pipeline screens. I also checked notebook metadata for saved contact details after running widgets.
+I profiled the source data, chose the project structure and made the final decisions about how to model the Bronze, Silver and Gold layers. I used ChatGPT and Codex to interpret the BLS data dictionary, compare design options and draft code. This included the HTTP retry logic, conditional requests, checksum-based file handling, PySpark and Spark SQL transformations, and validation notebooks.
+
+I checked those suggestions against the data. For example, I compared all 46,280 Current records with AllData before choosing one source for the observation fact. I also tested both HTTP validators. The Last-Modified check returned 304 with zero downloaded bytes, which informed my choice for repeat BLS requests. I reran the pipeline to check that Silver results stayed stable and compared the PySpark results with all three SQL Gold views.
+
+I created the two-task Lakeflow job in the Databricks UI. AI helped draft the bundle YAML and troubleshoot deployment. I reviewed the deployment plan, bound the existing job and pipeline, deployed the bundle and confirmed that the end-to-end run succeeded. I also used AI to draft code comments and documentation, and Genie to refine the dashboard in the Databricks UI.
+
+## Retrospective
 
 The hardest decision was how to handle incomplete series. A filter requiring four quarters would have silently changed the winning year for one series, and an inner join would have hidden 54 annual-only series. Profiling the missing periods made those consequences visible. Keeping the full series list and showing the status lets an analyst decide whether a partial year is useful.

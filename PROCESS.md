@@ -1,71 +1,117 @@
-# Engineering decisions and validation
+# How I built and checked the data
 
-## What counts as a trusted observation?
+[Run the project](README.md) · [Source profiling](#source-profiling) · [File revisions](#file-revisions) · [Data quality](#data-quality) · [Business rules](#business-rules) · [Production priorities](#production-priorities) · [AI usage](#ai-usage)
 
-A BLS observation represents one series, year and period. Two details affected almost every downstream decision. The Current file overlaps the historical file, and the period field includes an annual average. Loading both files into the fact table or treating every period as a quarter would distort the results.
+The analyst needs one answer per series, a way to see gaps and a reliable refresh when a provider corrects a file. Three decisions shaped the design.
 
-I profiled the [BLS directory](https://download.bls.gov/pub/time.series/pr/) using its [file layout](https://download.bls.gov/pub/time.series/pr/pr.txt), series descriptions and period lookup. All 46,280 Current records matched AllData on the business key, with zero conflicting values. I kept both files in raw storage and used AllData for the observations table. This is an assumption about the source that I would recheck when BLS changes its releases.
-
-## Profiling and assumptions
-
-I used the [BLS exploration notebook](exploration/03_bls_exploration.ipynb) and [population exploration notebook](exploration/04_population_exploration.ipynb) to establish a baseline. These figures describe the development snapshot. They are useful for investigating change, but a new release can legitimately differ.
-
-| Source | Rows | Coverage | Finding and decision |
-| --- | ---: | --- | --- |
-| pr.data.0.Current | 46,280 | 1995–2026 | 337 series. No duplicate keys or blank values. Keep the file for reconciliation. |
-| pr.data.1.AllData | 92,449 | 1947–2026 | Same 337 series plus 46,169 additional observations. No duplicate keys or blank values. Use this file once for the full history. |
-| pr.period and pr.footnote | 5 periods and 1 flag | Q01–Q05 and R | Keep all periods in Silver. Only Q01–Q04 qualify for quarterly sums. Preserve the 4,399 observations marked revised. |
-| Data USA | 11 | 2013–2024 except 2020 | The response matched the API total. No duplicate nation-year keys, nulls, fractional counts or nonpositive counts. Preserve the gap. |
-
-**Reading a series.** A series fixes what is measured, for whom and in what units. For example, `PRS30006032` describes hours worked by all manufacturing workers, seasonally adjusted, expressed as a change from the previous quarter. A row adds a year, period and value. A negative value here indicates a decline in hours. Requiring every BLS value to be positive would discard real observations.
-
-**Quarter coverage.** Of 337 series, 283 reported quarterly observations and 54 reported only annual averages. Across the quarterly series, 17,879 series-year pairs contained four quarters and 362 contained three. Q01 was absent for 49 series in 1947 and 30 in 1987. Q04 was absent for 283 in 2026. When investigating gaps, compare with each series' start and end periods in `pr.series` before declaring a missing observation an error.
-
-**Decisions to confirm with the analyst.** This delivery uses the latest published snapshot and lets partial years compete because the brief's example sums available quarters. If the analyst needs four comparable quarters, exclude incomplete years before ranking. If they need results as known on a historical date, retain a release-by-release mapping of input versions. The current manifest alone cannot reconstruct that history.
-
-## How a run works
-
-The [Lakeflow job](resources/job.yml) separates network requests from Spark transformations. This keeps downloads and audit writes out of declarative dataset definitions. The second task starts only after ingestion succeeds. The [pipeline](resources/pipeline.yml) manages dependencies across Bronze, Silver and Gold. One concurrent job run limits competing manifest updates.
-
-### Ingestion challenges and mitigations
-
-The [ingestion notebook](ingestion/run_ingestion.ipynb) validates the contact, operational tables and Volume access before fetching data. It discovers all BLS files, including documentation and contacts. Only the downstream dependency check names the nine files the model requires. New files land automatically, while new formats need an explicit parsing decision.
-
-| Challenge | How the implementation handles it |
+| Decision | Why it matters |
 | --- | --- |
-| BLS access restrictions and rate limits | The [HTTP client](ingestion/http_client.py) includes a contact in the User-Agent per the [BLS policy](https://www.bls.gov/bls/pss.htm). GET requests use a 60-second timeout and up to three retries with backoff for 429 and selected 5xx responses. The client respects Retry-After. A 403 requires investigating access. These retries apply to HTTP requests. |
-| Repeated downloads | In my BLS test, the ETag request returned 200 with the full file. Sending If-Modified-Since with the saved Last-Modified value returned 304 and zero body bytes. [BLS ingestion](ingestion/bls_ingestion.py) only sends this condition for an active file that still exists locally. A missing copy triggers a fresh download. |
-| Revisions under the same filename | I compare SHA-256 hashes of downloaded bytes. The [storage helper](ingestion/storage.py) writes to `/Volumes/<catalog>/raw/landing/<source>/<hash>/<filename>` and verifies the saved bytes. Dates are easier to browse, but two revisions can arrive on one day. Hashes distinguish them and let identical content reuse an existing path. The audit preserves timing. |
-| A file disappears from the listing | An empty listing fails discovery. After successful BLS downloads or skips, the notebook checks missing URLs directly. Only 404 or 410 deactivates a resource. Access or network errors preserve its prior state. A failed request or missing required input blocks the pipeline. I tested deactivation with `pr.contacts` and later verified all 12 BLS files were active. |
-| Incomplete population response | [Data USA ingestion](ingestion/population_ingestion.py) rejects empty data or a count that differs from the reported total. The [API](https://datausa.io/about/api/) returned 11 ACS 1-year estimates from Census table B01003. The client fetches the JSON before comparing hashes, so a skipped write can still incur network transfer. |
+| Keep all BLS files and use AllData for observations | The Current file repeats 46,280 historical rows. Combining both would double-count them. |
+| Keep old file versions and select the active one | A corrected release can remove a quarter or restore an earlier file. |
+| Show incomplete coverage | Analysts can see which series have no quarterly data and which years lack population estimates. |
 
-### What happens on a rerun?
+## Source profiling
 
-The [Delta manifest](ingestion/manifest.py) keeps one current row per source system and URL. The audit records individual attempts, outcomes and bytes downloaded. On an unchanged rerun, all 13 resources were skipped. For a BLS 304, only `last_checked_at` and `run_id` change in the manifest. The active hash, path and ingestion timestamps stay the same.
+I checked the [BLS directory](https://download.bls.gov/pub/time.series/pr/) against the [provider's file layout](https://download.bls.gov/pub/time.series/pr/pr.txt), series titles and period lookup. The [BLS](exploration/03_bls_exploration.ipynb) and [population](exploration/04_population_exploration.ipynb) notebooks record the exploration.
 
-The notebook merges manifest records and appends the audit before checking the failure count and required inputs. Those writes are separate transactions. If one request fails, other files may already have advanced. Resolve the failure and rerun ingestion before starting transformations. Running the pipeline directly in this situation could mix releases.
+### What does one row mean?
 
-A successful download does not prove that Gold refreshed. If the pipeline fails after landing, its failure leaves the committed manifest in place. After fixing the cause, I would repair the failed pipeline task if the inputs are still appropriate. A normal refresh keeps Bronze checkpoints. Rerunning the whole job checks the sources again and can pick up a newer release.
+A **series** defines the measure, sector, workers and units. For example, `PRS30006032` tracks the seasonally adjusted change in hours worked by all manufacturing workers. A negative change means hours fell.
 
-### Why Silver uses the manifest
+An **observation** gives one value for a series, year and period. Those three fields form its business key. A population record has a different key, nation and year.
 
-Auto Loader tracks which paths Bronze has processed. Silver needs to know which version the provider currently publishes. The [Silver model](pipelines/dataquest_medallion_pipeline/transformations/silver.py) filters the manifest by source and active status, then uses a left semi join on filename and hash. A check timestamp or run ID change alone leaves the selected business rows unchanged.
+### What did the files contain?
 
-Two examples illustrate why the distinction matters.
+| Source | Years | Rows | Checks |
+| --- | --- | ---: | --- |
+| `pr.data.0.Current` | 1995–2026 | 46,280 | 337 series, no duplicate keys or blank values |
+| `pr.data.1.AllData` | 1947–2026 | 92,449 | 337 series, no duplicate keys or blank values |
+| Data USA, Census ACS 1-year table B01003 | 2013–2024 except 2020 | 11 | Matched the API total. Unique nation-year keys and positive whole counts with no nulls. |
 
-- **A quarter disappears.** Suppose a replacement AllData file omits Q03. Ranking Bronze rows by ingestion time within each series, year and period would still give the old Q03 row rank 1. Selecting the active file excludes it. This assumes a complete replacement snapshot. An incremental feed would need explicit update and deletion rules.
-- **An earlier version returns.** If the source changes from A to B and back to A, and the download detects the reversion, the manifest points back to A. With the original path, Bronze rows and checkpoint retained, Silver can reuse A without another Bronze append. The most recent Bronze ingestion timestamp would still point to B.
+Every Current key matched AllData with zero conflicting values. AllData had **46,169 extra observations**. Recheck the overlap when BLS changes its releases.
 
-### Modeling and quality
+Of the 92,449 observations, **72,602** were quarters and **19,847** were annual averages (`Q05`). The footnote `R` marked 4,399 revised observations.
 
-The diagram shows the Silver inputs each Gold view reads. The footnote lookup is available for interpreting revisions in Silver. None of the three questions requires joining it.
+### Where were quarters missing?
+
+Of 337 series, 283 had quarterly data and 54 had only annual averages. Across quarterly series, 17,879 series-year pairs contained four quarters and 362 contained three.
+
+| Year | Missing quarter | Affected series |
+| --- | --- | ---: |
+| 1947 | Q01 | 49 |
+| 1987 | Q01 | 30 |
+| 2026 | Q04 | 283 |
+
+Check the start and end periods in `pr.series` before treating a gap as an error. These counts describe the tested release. A future release can legitimately differ.
+
+## File revisions
+
+The [Lakeflow job](resources/job.yml) allows one run at a time to limit competing writes. The [ingestion notebook](ingestion/run_ingestion.ipynb) handles network calls, files and audit writes. Only a successful first task starts the [Spark Declarative Pipeline](resources/pipeline.yml).
+
+### What changes on each run?
+
+The [manifest](ingestion/manifest.py) keeps one row per source system and URL. Its active hash identifies the current file. The audit records each attempt, outcome and bytes downloaded. Auto Loader tracks which file paths Bronze has processed.
+
+**Worked example** for one file containing a full replacement snapshot. The counts below are illustrative. Each letter represents different file contents.
+
+| What the provider sends | Active version | Rows added to Bronze | Total in Bronze | Current rows in Silver |
+| --- | --- | ---: | ---: | ---: |
+| First release | A | 100 | 100 | 100 |
+| Ten more rows | B | 110 | 210 | 110 |
+| Smaller corrected file | C | 95 | 305 | 95 |
+| No change | C | 0 | 305 | 95 |
+| Restores the first release | A | 0 | 305 | 100 |
+
+[Silver](pipelines/dataquest_medallion_pipeline/transformations/silver.py) uses a left semi join. It keeps Bronze rows whose filename and hash match an active manifest entry for that source.
+
+- **Why not take the latest row per key?** If C omits Q03, the older Q03 would still rank first for that key. Selecting the whole active file removes it. An incremental feed would need explicit update and deletion rules.
+- **Why can A return without another append?** Once the client detects the reversion, Silver can select A again if its file, Bronze rows and checkpoint remain available. The latest Bronze timestamp would still point to C.
+
+On the actual unchanged run, all 13 resources skipped a new write. A BLS 304 updates only `last_checked_at` and `run_id` in the manifest. The active path, hash and ingestion timestamps stay the same.
+
+### How ingestion handles source changes
+
+The notebook checks the contact, operational tables and Volume access. It discovers the full BLS listing, including documentation and contacts. Only the dependency check names the nine files the model requires. New files land automatically. New formats still need a parsing decision.
+
+<details>
+<summary>See the five checks for HTTP errors, unchanged files, revisions, removals and incomplete responses</summary>
+
+| Situation | Current behavior |
+| --- | --- |
+| Access blocked or rate limited | The [HTTP client](ingestion/http_client.py) includes a contact in the User-Agent under the [BLS policy](https://www.bls.gov/bls/pss.htm). GET requests use a 60-second timeout, up to three retries with backoff for 429 and selected 5xx responses, and respect Retry-After. Investigate a 403. |
+| BLS file unchanged | In my test, ETag returned 200 with the full file. `If-Modified-Since` returned 304 with zero body bytes. [BLS ingestion](ingestion/bls_ingestion.py) uses the saved Last-Modified value only for an active file still present in storage. A missing copy triggers a download. |
+| Same filename, different contents | The [storage helper](ingestion/storage.py) hashes all downloaded bytes with SHA-256 and verifies the saved copy. Two revisions on the same date can have different hashes. Identical content reuses the existing path. The audit records when it arrived. |
+| File disappears | An empty listing fails discovery. After successful downloads or skips, ingestion checks missing URLs directly. Only 404 or 410 deactivates a file. Network or access errors preserve prior state. I tested removal with `pr.contacts` and confirmed all 12 files were active afterward. |
+| Incomplete population response | [Data USA ingestion](ingestion/population_ingestion.py) rejects an empty response dataset or a count different from the [API](https://datausa.io/about/api/) total. It downloads JSON before comparing hashes, so skipping a write can still use bandwidth. |
+
+Raw files use `/Volumes/<catalog>/raw/landing/<source>/<hash>/<filename>`.
+
+</details>
+
+### Which task should I rerun?
+
+**Ingestion failed.** The notebook merges manifest records and appends the audit in separate transactions before checking failures and required files. Some files may already have advanced. Fix the error and rerun the full job. Starting the pipeline alone could mix releases.
+
+**Pipeline failed after ingestion.** The manifest stays committed. If the saved inputs are still appropriate, correct the issue and repair the pipeline task. A normal refresh keeps Bronze checkpoints. A full job rerun checks the sources again and may pick up a newer release.
+
+## Data quality
+
+| Layer | What it does | What it checks |
+| --- | --- | --- |
+| Bronze | Auto Loader reads immutable versions into ten streaming tables and retains file identity. | Explicit schemas and required keys. The seven [reference loaders](pipelines/dataquest_medallion_pipeline/transformations/bronze_reference.py) also check rescued data. |
+| Silver | Builds three dimensions and two facts. BLS values use signed `DECIMAL(18,6)`. Population uses `BIGINT`. | Nonempty, unique series snapshot. Unique fact keys, positive whole population counts and matching series and periods. Left joins expose unknown codes for rejection. |
+| Gold | Publishes three Spark SQL materialized views. | Six distinct population years in six rows, meaningful series labels and non-null years and values in manufacturing rows. |
+
+A failed expectation can stop an affected update. Other tables may already have refreshed. Check all three outputs before release. Valid rows alone cannot prove a source file was complete.
+
+### How Silver feeds Gold
 
 ```mermaid
-flowchart TD
-    obs["fact_bls_observations · series, year, period"]
-    series["dim_series · one current label per series"]
-    period["dim_period · one row per period"]
-    pop["fact_population · nation and year"]
+flowchart LR
+    obs["fact_bls_observations"]
+    series["dim_series"]
+    period["dim_period"]
+    pop["fact_population"]
     pop --> stats["1 · Population statistics"]
     period --> best["2 · Best year by series"]
     series --> best
@@ -77,48 +123,61 @@ flowchart TD
     class stats,best,hours result
 ```
 
-**Bronze** uses Auto Loader to read immutable file versions into ten streaming tables. File identity lets downstream logic distinguish revisions. Explicit schemas and required-key checks catch parsing problems early. The seven [reference loaders](pipelines/dataquest_medallion_pipeline/transformations/bronze_reference.py) also check rescued data. These checks cannot establish that the provider supplied every expected row.
+`dim_series` combines sector, measure, duration, worker class and seasonal adjustment. AUTO CDC FROM SNAPSHOT applies SCD Type 1, so even older observations use the current label. Type 2 would preserve past labels if analysts needed them. `dim_period` distinguishes quarters from annual averages. `dim_footnote` explains revisions and is available separately.
 
-**Silver** enriches series with sector, measure, duration, worker class and seasonal adjustment. AUTO CDC FROM SNAPSHOT maintains the latest description per series using SCD Type 1. Analysts need the current label for historical observations. A request to reproduce labels as originally published would justify Type 2 history.
+I chose SQL so reviewers can follow the joins, ranking and aggregates directly. [Gold validation](tests/05_gold_pyspark_validation.ipynb) implements all three answers independently in PySpark. Running `exceptAll` both ways catches missing rows, extra rows and duplicate-count differences. This keeps a single published result for each question.
 
-Period and footnote lookups preserve the meaning of Q05 and the revision flag R. The observation fact uses the BLS key above. The population fact uses nation and year. Silver casts signed BLS values to `DECIMAL(18,6)` and accepts positive whole population counts as `BIGINT`. It checks that the series snapshot is nonempty and unique. Duplicate fact keys fail validation. Left joins to series and period retain unmatched observations so a rule can flag them instead of silently losing rows. A failed expectation can stop the affected update. Independent flows may already have completed, so a failed run warrants review before results are distributed.
+## Business rules
 
-**Gold** uses Spark SQL materialized views because the joins, ranking and aggregation are straightforward for a SQL reviewer to follow. I implemented all three calculations separately with the PySpark DataFrame API in [test 05](tests/05_gold_pyspark_validation.ipynb). Comparing both directions with `exceptAll` catches missing rows, extra rows and differences in duplicate counts without maintaining a second set of published results.
+### 1. US population
 
-## Reading the results
+I used `STDDEV_POP` because the six estimates cover the entire requested interval, 2013–2018. The mean was **322,069,808** people and the standard deviation was **3,796,119.94**.
 
-1. **Population statistics.** I used all six US estimates from 2013 through 2018 inclusive. The six years are the entire requested interval, so I chose `STDDEV_POP`. The mean was 322,069,808 and the standard deviation was 3,796,119.94 people. The expectation checks both row count and distinct years.
-2. **Best year.** I summed available quarters Q01–Q04, excluded the Q05 annual average and used the earliest year to break ties. A partial year can win, especially for series with negative values. I retained the quarter count and status so readers can see that limitation. Of 337 series, 282 had a complete winning year and one had a partial winner (PRS32006212, 1987, three quarters totaling 18.7). The other 54 had only annual observations and retain a null best year. For percentages, the sum is a ranking score and should never be interpreted as compounded annual growth.
-3. **Manufacturing hours.** [PRS30006032](https://fred.stlouisfed.org/series/PRS30006032) reports the annualized percentage change in seasonally adjusted manufacturing hours worked. Q01 compares the first quarter with the preceding year's fourth quarter. I kept Q01 observations and left joined US population on year. This preserved all 39 years from 1988 through 2026. Eleven matched. The source had no 2020 estimate, so the dashboard shows a gap and the table displays N/A for unavailable population.
+### 2. Best year for every series
 
-These figures describe the tested snapshot. Silver had 92,449 distinct observations, including 72,602 quarterly and 19,847 annual records, with no missing series or period matches. I used rerun comparisons to check stability rather than enforcing these counts on future releases.
+I summed available Q01–Q04 values and excluded Q05. The brief's example uses available quarters, so partial years compete. The earliest year wins a tie. A left join from the full series list keeps annual-only series visible.
+
+| Status | Series | Interpretation |
+| --- | ---: | --- |
+| `COMPLETE_YEAR` | 282 | Four quarters contributed to the winning sum. |
+| `PARTIAL_YEAR` | 1 | PRS32006212 won in 1987 with three quarters totaling 18.7. |
+| `NO_QUARTERLY_DATA` | 54 | No eligible year. The result stays null. |
+
+Partial years can win more easily when values are negative. Confirm the comparison rule with the analyst. To require four quarters, filter **before ranking**. Filtering the finished view only hides partial winners. Sums of percentages are ranking scores and do not measure compounded annual growth.
+
+### 3. Manufacturing hours and population
+
+[PRS30006032](https://fred.stlouisfed.org/series/PRS30006032) reports an annualized percentage change. Q01 compares the first quarter with the previous year's fourth quarter.
+
+I left joined US population by year. All **39** Q1 observations from 1988–2026 remain visible. Eleven matched. The dashboard shows a gap for 2020 and displays unavailable population as N/A.
 
 ## Deployment and access
 
-The [bundle](databricks.yml) passes one catalog to ingestion and pipeline configuration. Schema names stay fixed. I bound the existing UI resources to the development bundle, reviewed the plan, deployed and ran the job successfully. A subsequent plan still reported workspace parent-path differences for both resources. The [runbook](README.md) covers new installations and existing resources. Deployment is manual through the CLI. The dashboard was built separately in the Databricks UI.
+The [bundle](databricks.yml) passes the same catalog to ingestion and the pipeline. Schema names stay fixed. I bound the existing UI resources, reviewed the plan, deployed through the CLI and ran the job successfully. A later plan still showed workspace parent-path differences for both resources. The [runbook](README.md) covers fresh installation and binding. I built the dashboard separately in the UI.
 
-The analyst group has USE CATALOG, USE SCHEMA on Gold and schema-level SELECT. This covers future Gold datasets too, so Gold should contain only analyst-approved outputs. I verified the group grants with SHOW GRANTS. A separate non-admin identity should also test effective permissions, including inherited access, before production use.
+I verified that `dataquest_analysts` had `USE CATALOG` plus `USE SCHEMA` and `SELECT` on Gold with `SHOW GRANTS`. Schema-level SELECT covers future Gold datasets too. Keep Gold limited to approved data and test inherited permissions with a non-admin analyst before rollout.
 
-## What I would change for production
+## Production priorities
 
-- **Catch incomplete snapshots before activation.** A valid checksum can still describe a truncated source file. Compare headers, row counts and series coverage with the previous release. Hold suspicious drops for review before changing the active hash. Recheck Current against AllData and add pagination if the population API starts splitting results.
-- **Detect missed revisions.** If BLS reuses an older modification timestamp, a conditional request can miss changed bytes. Periodically download without the condition and compare hashes, or use a reliable provider version ID or checksum when available.
-- **Bound memory and I/O.** The tested BLS files totaled about 5.9 MB. The current client buffers each response, and storage verification rereads the file. SHA-256 work grows linearly with bytes per pass. For large files, stream chunks into a temporary file while hashing, verify it, then publish under the final hash. This bounds memory while still reading every byte.
-- **Control refresh costs.** An unchanged result can still require downstream computation after a manifest update. Measure refresh costs first. If material, keep routine check timestamps in the audit and update the manifest only when source state changes.
-- **Support exact replay.** Agree on a retention period for raw versions and Bronze history. If a failed run must reproduce the exact inputs, record the complete set of active hashes per run. Monitor freshness and rejected rows alongside job failure alerts.
-- Use a dedicated run identity, environment-specific targets, a monitored contact address and CI checks before promotion. Restrict direct job and pipeline edits to prevent configuration drift.
+These are proposed improvements. The first priority is preventing incomplete releases from reaching analysts.
+
+| Risk | Next step |
+| --- | --- |
+| A shortened file passes its checksum | Compare headers, counts and series coverage before activation. Hold unexplained drops, recheck Current against AllData and add API pagination if needed. |
+| A reused modification timestamp hides a revision | Periodically fetch unconditionally and compare hashes, or use a reliable provider version or checksum. |
+| Larger files strain memory | BLS totaled about 5.9 MB. The client buffers responses and rereads saved files. Hashing costs grow linearly per pass. Stream chunks to temporary storage while hashing, verify and publish under the final hash. |
+| Unchanged inputs still trigger computation | Measure refresh costs. If material, keep routine check times in the audit and update the manifest only on state changes. |
+| Exact replay is required | Agree on retention for raw files and Bronze. Save the full set of active hashes per release. The current manifest alone cannot reproduce every historical run. |
+| Operational ownership changes | Use a dedicated run identity, monitored contact, separate targets and CI checks. Restrict direct edits and monitor freshness and rejected rows alongside failure alerts. |
 
 ## AI usage
 
-I profiled the source data, chose the project structure and made the final decisions about how to model the Bronze, Silver and Gold layers. I used ChatGPT and Codex to interpret the BLS data dictionary, compare design options and draft code. This included the HTTP retry logic, conditional requests, checksum-based file handling, PySpark and Spark SQL transformations, and validation notebooks.
+I profiled the sources, chose the structure and made the modeling decisions. ChatGPT and Codex helped interpret BLS documentation, compare designs and draft HTTP retries, conditional requests, checksum handling, Spark SQL, PySpark, tests, comments and documentation.
 
-I checked those suggestions against the data. For example, I compared all 46,280 Current records with AllData before choosing one source for the observation fact. I also tested both HTTP validators. The Last-Modified check returned 304 with zero downloaded bytes, which informed my choice for repeat BLS requests. I reran the pipeline to check that Silver results stayed stable and compared the PySpark results with all three SQL Gold views.
+I checked the suggestions against the data. I compared all 46,280 Current rows with AllData, tested both HTTP validators, checked Silver stability on reruns and compared each SQL answer with PySpark. Silver had 92,449 unique observations and no missing series or period matches.
 
-I created the two-task Lakeflow job in the Databricks UI. AI helped draft the bundle YAML and troubleshoot deployment. I reviewed the deployment plan, bound the existing job and pipeline, deployed the bundle and confirmed that the end-to-end run succeeded. I also used AI to draft code comments and documentation, and Genie to refine the dashboard in the Databricks UI.
-
-Codex helped prepare the handover diagrams and checked the implementation with simulated HTTP responses, temporary files and small SQL examples covering ties, partial years and missing population. Those local checks exercise specific cases. The workspace runs above tested the integrated workflow.
+I created the two-task job in the UI. AI helped draft bundle YAML and troubleshoot deployment. I reviewed, bound, deployed and ran the resources. Genie helped refine the dashboard. Codex also drafted diagrams and tested isolated cases with simulated HTTP responses, temporary files and sample SQL rows for ties, partial years and missing population.
 
 ## Retrospective
 
 The hardest decision was how to handle incomplete series. A filter requiring four quarters would have silently changed the winning year for one series, and an inner join would have hidden 54 annual-only series. Profiling the missing periods made those consequences visible. Keeping the full series list and showing the status lets an analyst decide whether a partial year is useful.
-

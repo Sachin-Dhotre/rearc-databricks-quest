@@ -16,6 +16,8 @@ December 2026 development run. These figures can change with new releases.
 | Which year had the largest quarterly sum for each series? | **337 series**. 282 winners had four quarters, one had three and 54 series had no quarterly data. | `best_year_by_series` |
 | How did Q1 manufacturing hours change each year? | **39 years** from 1988 to 2026. Eleven matched population estimates. The other 28 retain their hours value. | `manufacturing_hours_population` |
 
+Gold reports the population standard deviation for the full six-year interval. Treating those years as a sample gives **4,158,441.04** for comparison.
+
 Compare scores within a series. Summed percentage changes rank years but do not measure compounded growth. The hours view reports the annualized change from the preceding quarter. Missing population stays null.
 
 [Gold SQL](pipelines/dataquest_medallion_pipeline/transformations/gold.sql) · [Equivalent PySpark and validation](tests/05_gold_pyspark_validation.ipynb) · [Business rules](PROCESS.md#business-rules)

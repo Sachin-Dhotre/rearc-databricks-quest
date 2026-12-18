@@ -14,12 +14,13 @@ The five captures below show the pipeline, published datasets and three business
 
 ## Capture the tables
 
-In SQL Editor, run this read-only query. Replace `dataquest_dev` if you used another catalog. The development run published 10 Bronze, 5 Silver and 3 Gold datasets. Temporary pipeline views are outside this inventory.
+In SQL Editor, run this read-only query. Replace `dataquest_dev` if you used another catalog. The development run published 10 Bronze, 5 Silver and 3 Gold datasets. The type filter excludes internal managed backing tables. Temporary pipeline views are outside this inventory.
 
 ```sql
 SELECT table_catalog, table_schema, table_name, table_type
 FROM dataquest_dev.information_schema.tables
 WHERE table_schema IN ('bronze', 'silver', 'gold')
+  AND table_type IN ('STREAMING_TABLE', 'MATERIALIZED_VIEW')
 ORDER BY CASE table_schema WHEN 'bronze' THEN 1 WHEN 'silver' THEN 2 ELSE 3 END,
          table_name;
 ```

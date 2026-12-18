@@ -1,18 +1,96 @@
-# Databricks screenshots
+# Databricks results and execution evidence
 
-[Project overview](../README.md) · [Result queries](../README.md#query-the-answers) · [Business rules](../PROCESS.md#business-rules)
+[Project overview](../README.md) · [Business rules](../PROCESS.md#business-rules) · [Supporting evidence](#supporting-evidence) · [Verification queries](#verification-queries)
 
-The five captures below show the pipeline, published datasets and three business answers. Use one successful run for all captures. The example counts come from the December 2026 development run.
+These captures show the December 2026 development results. The pipeline overview and job details show separate successful runs. Select an image to inspect it at full size.
 
-| File | What to show |
-| --- | --- |
-| `01-pipeline.png` | Open **Jobs & Pipelines → dataquest_medallion_pipeline**. Select the completed update, fit the graph to the canvas and show the status and Bronze-to-Gold dependencies. |
-| `02-tables.png` | Show the catalog, schemas, names and object types. Use the inventory query below or separate Catalog Explorer captures if the list is too tall. |
-| `03-population.png` | Show the single result row with 2013–2018, six years, mean and standard deviation. Keep the exact values visible. |
-| `04-best-year.png` | Show the series ID, readable title, winning year, sum, quarter count and status. Include a complete winner, the partial winner and an annual-only series. |
-| `05-manufacturing.png` | Show `PRS30006032`, `Q01`, year, percentage change and population. Include 2019–2021 so the missing 2020 estimate is visible. |
+## Pipeline graph
 
-## Capture the tables
+The completed Spark Declarative Pipeline connects Bronze inputs to Silver tables and three Gold views.
+
+[![Pipeline graph](01-pipeline.png)](01-pipeline.png)
+
+## Unity Catalog inventory
+
+The inventory lists 18 published datasets across 10 Bronze, 5 Silver and 3 Gold objects.
+
+[![Unity Catalog inventory](02-tables.png)](02-tables.png)
+
+## US population, 2013–2018
+
+Across six annual estimates, the mean was **322,069,808** people and the population standard deviation was **3,796,119.94**.
+
+[![US population, 2013–2018](03-population.png)](03-population.png)
+
+## Best year by series
+
+All **337 series** appear. The first three rows illustrate a complete year, an annual-only series and a partial year. For PRS32006212, three quarters in 1987 sum to 18.7.
+
+[![Best year by series](04-best-year.png)](04-best-year.png)
+
+## Q1 manufacturing hours and population
+
+The result retains **39 years** for PRS30006032. In 2020, the hours change was −7.0% and population was unavailable. Both neighboring years have population estimates.
+
+[![Q1 manufacturing hours and population](05-manufacturing.png)](05-manufacturing.png)
+
+## Supporting evidence
+
+<details>
+<summary>Lakeflow job</summary>
+
+Ingestion succeeded in 33 seconds. The dependent pipeline succeeded in 2 minutes 2 seconds. Total elapsed time was 2 minutes 36 seconds.
+
+[![Lakeflow job](06-job.png)](06-job.png)
+
+</details>
+
+<details>
+<summary>Dashboard overview</summary>
+
+Population counters, sector and measure filters, and a searchable series table.
+
+[![Dashboard overview](07a-dashboard.png)](07a-dashboard.png)
+
+</details>
+
+<details>
+<summary>Dashboard trends</summary>
+
+The gap in the population chart marks the missing 2020 estimate. The manufacturing series continues through that year.
+
+[![Dashboard trends](07b-dashboard.png)](07b-dashboard.png)
+
+</details>
+
+<details>
+<summary>Bundle validation and resource summary</summary>
+
+The dev bundle passed validation. The summary lists the job and pipeline. The job and pipeline screenshots show successful execution.
+
+[![Bundle validation and resource summary](08-deployment.png)](08-deployment.png)
+
+</details>
+
+<details>
+<summary>Analyst grants</summary>
+
+The group has USE CATALOG and Gold USE SCHEMA and SELECT. These results show group grants. Effective permissions also depend on other memberships.
+
+[![Analyst grants](09-grants.png)](09-grants.png)
+
+</details>
+
+<details>
+<summary>Ingestion reruns</summary>
+
+Each of the five displayed runs skipped all 13 resources and recorded zero failures. The 1,401 downloaded bytes per run match the population JSON response size.
+
+[![Ingestion reruns](10-rerun.png)](10-rerun.png)
+
+</details>
+
+## Verification queries
 
 In SQL Editor, run this read-only query. Replace `dataquest_dev` if you used another catalog. The development run published 10 Bronze, 5 Silver and 3 Gold datasets. The type filter excludes internal managed backing tables. Temporary pipeline views are outside this inventory.
 
@@ -25,7 +103,7 @@ ORDER BY CASE table_schema WHEN 'bronze' THEN 1 WHEN 'silver' THEN 2 ELSE 3 END,
          table_name;
 ```
 
-## Capture the answers
+### Query the Gold views
 
 Run each statement separately. Keep the source view, column labels and result count visible. The second query puts one example of each status first and keeps all series in the result.
 
@@ -50,19 +128,3 @@ SELECT series_id, period, year, hours_worked_pct_change, population
 FROM dataquest_dev.gold.manufacturing_hours_population
 ORDER BY year DESC;
 ```
-
-## Optional evidence
-
-| File | What to show |
-| --- | --- |
-| `06-job.png` | Both Lakeflow tasks succeeded in the same run. |
-| `07-dashboard.png` | Clear filters and hide the editing panel. Use two images if the dashboard scrolls. |
-| `08-deployment.png` | Show a successful bundle deployment log if available. A bundle summary identifies the deployed resources. |
-| `09-grants.png` | Show the analyst group's catalog and Gold grants. |
-| `10-rerun.png` | Show the ingestion summary for an unchanged rerun. The development example skipped 13 resources with zero failures. |
-
-## Save and attach
-
-1. On macOS, press **Shift + Command + 4** and drag around the relevant area. Leave out browser tabs, email addresses, personal workspace paths and credentials.
-2. Rename the PNG files using the names above. In GitHub, select the documentation branch, open `screenshots/` and choose **Add file → Upload files**. Commit the images to that branch.
-3. Open the saved images to check readability. After merging, verify that the files appear in the submission branch. Attach the required images to the submission as well.

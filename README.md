@@ -71,11 +71,8 @@ Set `BUNDLE_VAR_contact_email` to a monitored address if needed. Keep personal v
 When adopting an existing pipeline and job, verify both IDs, replace the placeholders and bind once. Review each import prompt. Skip binding on a new installation.
 
 ```bash
-databricks bundle validate -t dev
-databricks bundle plan -t dev
-databricks bundle deploy -t dev
-databricks bundle summary -t dev
-databricks bundle run dataquest -t dev
+databricks bundle deployment bind medallion <pipeline-id> -t dev
+databricks bundle deployment bind dataquest <job-id> -t dev
 ```
 
 </details>
@@ -85,8 +82,11 @@ databricks bundle run dataquest -t dev
 Run one command at a time. **Review the plan before deployment.** Expect one job and one pipeline, or updates to the bound IDs. Only the last command starts the job.
 
 ```bash
-databricks bundle deployment bind medallion <pipeline-id> -t dev
-databricks bundle deployment bind dataquest <job-id> -t dev
+databricks bundle validate -t dev
+databricks bundle plan -t dev
+databricks bundle deploy -t dev
+databricks bundle summary -t dev
+databricks bundle run dataquest -t dev
 ```
 
 The bundle uploads runtime code. Setup, exploration and test notebooks stay in Git. [Analyst permissions and dashboard setup](PROCESS.md#deployment-and-access) are separate workspace steps.

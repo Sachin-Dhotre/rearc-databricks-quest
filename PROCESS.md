@@ -1,14 +1,12 @@
 # How I built and checked the data
 
-[Run the project](README.md) · [Source profiling](#source-profiling) · [File revisions](#file-revisions) · [Data quality](#data-quality) · [Business rules](#business-rules) · [Production priorities](#production-priorities) · [AI usage](#ai-usage)
+[Run the project](README.md) · [Source profiling](#source-profiling) · [Design decisions](#design-decisions) · [File revisions](#file-revisions) · [Data quality](#data-quality) · [Business rules](#business-rules) · [Operations](#operations) · [Production priorities](#production-priorities) · [AI usage](#ai-usage)
 
-The analyst needs one answer per series, a way to see gaps and a reliable refresh when a provider corrects a file. Three decisions shaped the design.
+## Client requirements
 
-| Decision | Why it matters |
-| --- | --- |
-| Keep all BLS files and use AllData for observations | The Current file repeats 46,280 historical rows. Combining both would double-count them. |
-| Keep old file versions and select the active one | A corrected release can remove a quarter or restore an earlier file. |
-| Show incomplete coverage | Analysts can see which series have no quarterly data and which years lack population estimates. |
+Analysts need a complete series list, clear explanations for missing values and a safe way to refresh corrected data. I treated the three Gold views as the deliverable. The dashboard lets users explore the same results without SQL.
+
+I used three acceptance checks. Every series must have a label and an understandable outcome. Missing population must leave the corresponding manufacturing observation intact. Repeating a run with unchanged sources must preserve the business results.
 
 ## Source profiling
 
@@ -36,6 +34,9 @@ Of the 92,449 observations, **72,602** were quarters and **19,847** were annual 
 
 Of 337 series, 283 had quarterly data and 54 had only annual averages. Across quarterly series, 17,879 series-year pairs contained four quarters and 362 contained three.
 
+<details>
+<summary>Inspect the 362 three-quarter cases</summary>
+
 | Year | Missing quarter | Affected series |
 | --- | --- | ---: |
 | 1947 | Q01 | 49 |
@@ -43,6 +44,20 @@ Of 337 series, 283 had quarterly data and 54 had only annual averages. Across qu
 | 2026 | Q04 | 283 |
 
 Check the start and end periods in `pr.series` before treating a gap as an error. These counts describe the tested release. A future release can legitimately differ.
+
+</details>
+
+## Design decisions
+
+| Choice | Reason | Alternative and trade-off |
+| --- | --- | --- |
+| SHA-256 file paths | Reuse identical content and distinguish same-day revisions. | Date folders are easier to browse but need another identifier for multiple revisions. |
+| Active manifest | Select the whole current snapshot, including removals. | Ranking rows by arrival can retain a deleted quarter. |
+| Auto Loader for Bronze | Track files already processed across runs. | A batch scan is simple at this size but may reread historical files. |
+| SCD Type 1 for series | Keep one current description per series through managed snapshot updates. | A materialized view could also serve this small lookup. Type 2 adds history if original labels become necessary. |
+| SQL materialized views for Gold | Make ranking and joins easy to review and let Databricks manage refreshes. | Custom Delta merges offer more control but require explicit update and deletion logic. |
+| Two dependent job tasks | Keep HTTP calls outside Spark dataset definitions and allow separate recovery. | One task reduces configuration but couples retries. |
+| Catalog per environment | Keep schema names stable when deploying the same code elsewhere. | A fixed catalog saves a parameter but requires code edits for another environment. |
 
 ## File revisions
 
@@ -88,12 +103,6 @@ Raw files use `/Volumes/<catalog>/raw/landing/<source>/<hash>/<filename>`.
 
 </details>
 
-### Which task should I rerun?
-
-**Ingestion failed.** The notebook merges manifest records and appends the audit in separate transactions before checking failures and required files. Some files may already have advanced. Fix the error and rerun the full job. Starting the pipeline alone could mix releases.
-
-**Pipeline failed after ingestion.** The manifest stays committed. If the saved inputs are still appropriate, correct the issue and repair the pipeline task. A normal refresh keeps Bronze checkpoints. A full job rerun checks the sources again and may pick up a newer release.
-
 ## Data quality
 
 | Layer | What it does | What it checks |
@@ -125,7 +134,7 @@ flowchart LR
 
 `dim_series` combines sector, measure, duration, worker class and seasonal adjustment. AUTO CDC FROM SNAPSHOT applies SCD Type 1, so even older observations use the current label. Type 2 would preserve past labels if analysts needed them. `dim_period` distinguishes quarters from annual averages. `dim_footnote` explains revisions and is available separately.
 
-I chose SQL so reviewers can follow the joins, ranking and aggregates directly. [Gold validation](tests/05_gold_pyspark_validation.ipynb) implements all three answers independently in PySpark. Running `exceptAll` both ways catches missing rows, extra rows and duplicate-count differences. This keeps a single published result for each question.
+The [PySpark alternative](tests/05_gold_pyspark_validation.ipynb) implements all three calculations independently. Comparing results both ways with `exceptAll` catches missing or extra rows and differing duplicate counts. Both versions could share a mistaken assumption, so I also checked coverage and edge cases against the source.
 
 ## Business rules
 
@@ -151,11 +160,56 @@ Partial years can win more easily when values are negative. Confirm the comparis
 
 I left joined US population by year. All **39** Q1 observations from 1988–2026 remain visible. Eleven matched. The dashboard shows a gap for 2020 and displays unavailable population as N/A.
 
+## Operations
+
+| Responsibility | Current practice |
+| --- | --- |
+| Run the workflow | Start `dataquest_end_to_end_job` on demand. Only one run can execute at a time. |
+| Monitor the run | The configured contact gets failure emails. Inspect task logs, the ingestion audit and pipeline expectations. The printed ingestion UUID differs from the Lakeflow run ID. |
+| Check freshness | Confirm the latest successful source check and both task outcomes. A newer manifest entry alone cannot establish that Gold refreshed. |
+| Release results | Compare coverage and all three views with the previous successful release. Hold distribution if a discrepancy remains unexplained. |
+| Agree on recurring delivery | The client should name an operator and agree on a refresh schedule with analysts. Add the schedule to [job.yml](resources/job.yml) and redeploy. Triggering on the manifest risks a loop because each run updates it. |
+
+### Recovery
+
+Manifest updates and audit appends are separate transactions. The notebook checks failures and required files afterward. An unsuccessful ingestion can leave a mix of releases. Rerun ingestion before refreshing downstream tables in that case.
+
+| Symptom | What to do |
+| --- | --- |
+| Ingestion failed | Check task logs, contact, Volume access and `ops.ingestion_audit` using the printed UUID. Early failures may have no audit entry. Fix the cause and rerun the job. |
+| Required BLS file missing | Check the listing, direct URL and manifest. For a renamed or changed input, update the parser and dependency check together. Rerun ingestion first. |
+| Pipeline expectation failed | Locate the rule, source and hash. If inputs are valid, fix the logic and repair the pipeline task. If inputs changed, rerun the job. Check all three views because independent tables can refresh separately. |
+| Job succeeded but coverage fell | Hold publication. Compare hashes, row counts and missing periods with the prior release. Confirm the change or correct the input. A normal retry keeps checkpoints. |
+
+Repairing the pipeline with unchanged inputs keeps Bronze checkpoints during a normal refresh. Rerunning the entire job checks the providers again and can pick up newer files.
+
+### Repeat the tests
+
+<details>
+<summary>Run HTTP, storage, Silver and Gold checks</summary>
+
+These checks are manual. Pipeline expectations run automatically.
+
+- [HTTP](tests/01_http_client_test.ipynb) and [storage](tests/02_storage_test.ipynb) check conditional requests and file reuse. Provide a valid contact for HTTP requests.
+- Run [Silver validation](tests/04_silver_validation.ipynb) through `before_run`. Rerun the job with unchanged sources. In the original session, run the final comparison cell. Expect five PASS results. Without the intervening run, the test compares the same snapshot with itself.
+- Run [Gold validation](tests/05_gold_pyspark_validation.ipynb) against the same catalog. It compares all three SQL results with PySpark in both directions.
+
+</details>
+
 ## Deployment and access
 
 The [bundle](databricks.yml) passes the same catalog to ingestion and the pipeline. Schema names stay fixed. I bound the existing UI resources, reviewed the plan, deployed through the CLI and ran the job successfully. A later plan still showed workspace parent-path differences for both resources. The [runbook](README.md) covers fresh installation and binding. I built the dashboard separately in the UI.
 
-I verified that `dataquest_analysts` had `USE CATALOG` plus `USE SCHEMA` and `SELECT` on Gold with `SHOW GRANTS`. Schema-level SELECT covers future Gold datasets too. Keep Gold limited to approved data and test inherited permissions with a non-admin analyst before rollout.
+I verified the analyst group's `USE CATALOG`, Gold `USE SCHEMA` and Gold `SELECT` grants with `SHOW GRANTS`. Schema-level SELECT also covers future Gold datasets. Keep Gold limited to approved outputs.
+
+<details>
+<summary>Set up analyst access and recreate the dashboard</summary>
+
+1. Create the `dataquest_analysts` account group. A grant administrator can run [03_unity_catalog_governance](setup/03_unity_catalog_governance.ipynb). It targets `dataquest_dev` explicitly. Verify grants and test access as a non-admin analyst.
+2. Add the three Gold views to the dashboard. Use two population counters and a searchable best-year table. Apply sector and measure filters only to that table.
+3. Show a year-ordered detail table and separate trend charts for hours and population. Label the annualized rate and leave the 2020 gap visible. Manage dashboard sharing separately.
+
+</details>
 
 ## Production priorities
 
@@ -164,9 +218,10 @@ These are proposed improvements. The first priority is preventing incomplete rel
 | Risk | Next step |
 | --- | --- |
 | A shortened file passes its checksum | Compare headers, counts and series coverage before activation. Hold unexplained drops, recheck Current against AllData and add API pagination if needed. |
+| A changed source schema misaligns fields | Compare headers and types with the expected layout. Isolate unexpected versions for review before activation. |
 | A reused modification timestamp hides a revision | Periodically fetch unconditionally and compare hashes, or use a reliable provider version or checksum. |
 | Larger files strain memory | BLS totaled about 5.9 MB. The client buffers responses and rereads saved files. Hashing costs grow linearly per pass. Stream chunks to temporary storage while hashing, verify and publish under the final hash. |
-| Unchanged inputs still trigger computation | Measure refresh costs. If material, keep routine check times in the audit and update the manifest only on state changes. |
+| A Silver or Gold refresh may recompute the full result even when ingestion skips every file | Measure refresh costs. If material, keep routine check times in the audit and update the manifest only on state changes. |
 | Exact replay is required | Agree on retention for raw files and Bronze. Save the full set of active hashes per release. The current manifest alone cannot reproduce every historical run. |
 | Operational ownership changes | Use a dedicated run identity, monitored contact, separate targets and CI checks. Restrict direct edits and monitor freshness and rejected rows alongside failure alerts. |
 

@@ -1,22 +1,24 @@
 # US productivity and population on Databricks
 
-[Results](#results) · [Architecture](#architecture) · [Setup](#setup) · [Verification](#verification) · [Recovery](#recovery) · [Engineering decisions](PROCESS.md)
+[Results](#results) · [Screenshots](screenshots/) · [Setup](#setup) · [Verification](#verification) · [Design decisions](PROCESS.md) · [Recovery](PROCESS.md#recovery)
 
-One Lakeflow job collects US Bureau of Labor Statistics (BLS) files and Census population estimates from Data USA. Analysts can query three Gold views or use the **US Productivity & Population Insights** dashboard.
+## Business objective
+
+Give analysts a repeatable way to compare US productivity and population without downloading and reconciling files by hand. One Lakeflow job collects Bureau of Labor Statistics (BLS) files and Census estimates from Data USA. Analysts can query three Gold views or use the **US Productivity & Population Insights** dashboard.
 
 ## Results
 
-December 2026 development run. Future releases can change these figures.
+December 2026 development run. These figures can change with new releases.
 
-| Business question | Answer | Gold view |
+| Question | Answer | Gold view |
 | --- | --- | --- |
-| How much did US population vary from 2013 to 2018? | Mean **322,069,808** people. Standard deviation **3,796,119.94** across six years. | `population_statistics` |
-| Which year had the highest sum of quarterly values for each series? | **337 series**. 282 winners had four quarters, one had three and 54 series had only annual data. | `best_year_by_series` |
-| How did Q1 manufacturing hours change each year? | **39 observations** from 1988 to 2026. Eleven years matched US population estimates. The other 28 keep their hours value. | `manufacturing_hours_population` |
+| How much did US population vary in 2013–2018? | Mean **322,069,808** people. Population standard deviation **3,796,119.94** across six years. | `population_statistics` |
+| Which year had the largest quarterly sum for each series? | **337 series**. 282 winners had four quarters, one had three and 54 series had no quarterly data. | `best_year_by_series` |
+| How did Q1 manufacturing hours change each year? | **39 years** from 1988 to 2026. Eleven matched population estimates. The other 28 retain their hours value. | `manufacturing_hours_population` |
 
-Compare scores within a series. Adding quarterly rates gives a ranking score. It does not measure compounded annual growth. The hours measure is the annualized percentage change from the previous quarter. Missing population estimates appear as nulls.
+Compare scores within a series. Summed percentage changes rank years but do not measure compounded growth. The hours view reports the annualized change from the preceding quarter. Missing population stays null.
 
-[Read the Spark SQL](pipelines/dataquest_medallion_pipeline/transformations/gold.sql) · [Compare the PySpark implementation](tests/05_gold_pyspark_validation.ipynb)
+[Gold SQL](pipelines/dataquest_medallion_pipeline/transformations/gold.sql) · [Equivalent PySpark and validation](tests/05_gold_pyspark_validation.ipynb) · [Business rules](PROCESS.md#business-rules)
 
 ## Architecture
 
@@ -41,44 +43,32 @@ flowchart TD
     class G,D,Q output
 ```
 
-**Run the [job](resources/job.yml) to fetch new data.** It starts the [pipeline](resources/pipeline.yml) only after ingestion succeeds. Running the pipeline alone reads files already in the Volume.
+Run the [job](resources/job.yml) to check external sources. It starts the [pipeline](resources/pipeline.yml) after ingestion succeeds. The pipeline alone reads already landed files. Each environment uses one catalog with fixed `raw`, `ops`, `bronze`, `silver` and `gold` schemas.
 
-Each environment uses one catalog in Unity Catalog. Files land in `raw.landing`. The `ops` schema tracks the manifest and audit. The `bronze`, `silver` and `gold` schemas hold the data.
+## Repository guide
+
+| Path | Purpose |
+| --- | --- |
+| [setup/](setup/) | Catalog, schemas, Volume, operational tables and grants |
+| [exploration/](exploration/) | Source profiling and file comparisons |
+| [ingestion/](ingestion/) | HTTP requests, file storage, manifest and audit |
+| [pipelines/](pipelines/dataquest_medallion_pipeline/transformations/) | Bronze, Silver and Gold definitions |
+| [tests/](tests/) | Manual checks and alternative PySpark answers |
+| [resources/](resources/) and [databricks.yml](databricks.yml) | Job, pipeline and deployment settings |
+| [screenshots/](screenshots/) | Pipeline, table inventory and the three query results |
 
 ## Setup
 
-### 1. Prepare the workspace
-
-- Clone this repository into a Databricks Git folder. Use Unity Catalog, serverless compute and an authenticated Databricks CLI with bundle support. The tested CLI version was 1.31.0.
-- Check network access to both sources and availability of `requests` and `beautifulsoup4`. The setup identity needs permission to create the catalog and its objects. The deployment identity needs job and pipeline permissions and access to the input and output data.
-- Run [01_create_resources](setup/01_create_resources.ipynb) followed by [02_create_operational_tables](setup/02_create_operational_tables.ipynb). Use the same `catalog` widget in both. The default is `dataquest_dev`.
-
-### 2. Check the deployment settings
-
-Open a terminal in the repository root. Confirm the CLI points to the intended workspace. The [bundle](databricks.yml) defines one target, `dev`.
-
-| Setting | Default | When to change it |
-| --- | --- | --- |
-| `BUNDLE_VAR_catalog` | `dataquest_dev` | Match the setup widget. Use letters, digits and underscores, starting with a letter or underscore. A separate environment needs its own target and catalog to avoid redirecting the existing job. |
-| `BUNDLE_VAR_contact_email` | Deploying user's email | Set a monitored address for BLS identification and failure alerts. Keep personal values out of Git. |
-
-Set any overrides in the shell before running bundle commands.
+1. Clone the repository into a Databricks Git folder. Use Unity Catalog, serverless compute and an authenticated Databricks CLI with bundle support (tested with 1.31.0). Check access to both sources and availability of `requests` and `beautifulsoup4`.
+2. Run [01_create_resources](setup/01_create_resources.ipynb) then [02_create_operational_tables](setup/02_create_operational_tables.ipynb) with the same `catalog` widget. Setup needs permission to create the catalog and objects. Deployment needs job, pipeline and data access.
+3. Open a terminal at the repository root. Confirm the workspace and the `dev` target. The default catalog is `dataquest_dev`. The deploying user's email identifies BLS requests and receives failure alerts.
 
 <details>
-<summary><strong>Already have a job and pipeline in the UI?</strong> Bind them once before deployment.</summary>
+<summary>Override defaults or adopt existing workspace resources</summary>
 
-Skip this step for a new installation. Check both workspace IDs, replace the placeholders and review each import prompt.
+Set `BUNDLE_VAR_contact_email` to a monitored address if needed. Keep personal values out of Git. Set `BUNDLE_VAR_catalog` to match setup. Use letters, digits and underscores, starting with a letter or underscore. For an independent environment, create a separate target and catalog to avoid redirecting existing resources.
 
-```bash
-databricks bundle deployment bind medallion <pipeline-id> -t dev
-databricks bundle deployment bind dataquest <job-id> -t dev
-```
-
-</details>
-
-### 3. Deploy and run
-
-Run one command at a time. **Review the plan before deploying.** Expect one job and one pipeline. For bound resources, expect updates to the existing IDs.
+When adopting an existing pipeline and job, verify both IDs, replace the placeholders and bind once. Review each import prompt. Skip binding on a new installation.
 
 ```bash
 databricks bundle validate -t dev
@@ -88,13 +78,24 @@ databricks bundle summary -t dev
 databricks bundle run dataquest -t dev
 ```
 
-Deployment uploads runtime code and configures the resources. The summary lists their links. The last command starts the job. Setup, exploration and test notebooks stay in the Git folder.
+</details>
+
+### Deploy and run
+
+Run one command at a time. **Review the plan before deployment.** Expect one job and one pipeline, or updates to the bound IDs. Only the last command starts the job.
+
+```bash
+databricks bundle deployment bind medallion <pipeline-id> -t dev
+databricks bundle deployment bind dataquest <job-id> -t dev
+```
+
+The bundle uploads runtime code. Setup, exploration and test notebooks stay in Git. [Analyst permissions and dashboard setup](PROCESS.md#deployment-and-access) are separate workspace steps.
 
 ## Verification
 
-1. In **Jobs & Pipelines**, open `dataquest_end_to_end_job`. Confirm both tasks succeeded and inspect the pipeline graph and expectations.
-2. Use [ingestion validation](tests/03_ingestion_validation.ipynb) to check the manifest and audit. The ingestion notebook prints its own UUID, separate from the Lakeflow run ID. The tested run had 12 active BLS files and one Data USA response. A repeat skipped all 13 writes.
-3. Check Silver against the active source and the previous successful release. Bronze can contain older versions. Investigate unexplained drops before sharing results.
+1. Open `dataquest_end_to_end_job` in **Jobs & Pipelines**. Check both tasks, the graph and expectations.
+2. Run [ingestion validation](tests/03_ingestion_validation.ipynb). The tested run had 12 active BLS files and one Data USA response. A repeat skipped all 13 writes.
+3. Compare Silver with the active source and previous release. Investigate unexpected drops before sharing results. Bronze can contain older versions.
 
 ```sql
 USE CATALOG dataquest_dev;
@@ -113,7 +114,7 @@ FROM silver.fact_bls_observations;
 
 ### Query the answers
 
-Run each query separately in the same catalog. The second puts partial and annual-only cases first. The third shows recent years, including the 2020 gap.
+Run each query separately in the same catalog. The second puts exceptional cases first. The third shows the 2020 population gap alongside recent estimates.
 
 ```sql
 SELECT * FROM gold.population_statistics;
@@ -128,32 +129,4 @@ FROM gold.manufacturing_hours_population
 ORDER BY year DESC;
 ```
 
-<details>
-<summary><strong>Repeat the validation notebooks</strong> for file reuse, stable results and SQL versus PySpark</summary>
-
-These checks are manual. Pipeline expectations run automatically.
-
-- [HTTP](tests/01_http_client_test.ipynb) and [storage](tests/02_storage_test.ipynb) check conditional requests and file reuse. Provide a valid contact for HTTP requests.
-- Run [Silver validation](tests/04_silver_validation.ipynb) through `before_run`. Rerun the job with unchanged sources. In the original session, run the final comparison cell. Expect five PASS results. Without the intervening run, the test compares the same snapshot with itself.
-- Run [Gold validation](tests/05_gold_pyspark_validation.ipynb) against the same catalog. It compares all three SQL results with PySpark in both directions.
-
-</details>
-
-## Recovery
-
-The job runs on demand and emails the configured contact on failure. For recurring runs, agree on a refresh schedule, add it to [job.yml](resources/job.yml) and redeploy. A manifest trigger could retrigger the job because every run updates the manifest.
-
-| Symptom | What to do |
-| --- | --- |
-| Ingestion failed | Check task logs, contact, Volume access and `ops.ingestion_audit` using the printed UUID. Early failures may have no audit entry. Fix the cause and rerun the job. |
-| Required BLS file missing | Check the listing, direct URL and manifest. For a renamed or changed input, update the parser and dependency check together. Rerun ingestion first. |
-| Pipeline expectation failed | Locate the rule, source and hash. If inputs are valid, fix the logic and repair the pipeline task. If inputs changed, rerun the job. Check all three views because independent tables can refresh separately. |
-| Job succeeded but coverage fell | Hold publication. Compare hashes, row counts and missing periods with the prior release. Confirm the change or correct the input. A normal retry keeps checkpoints. |
-
-## Analyst access and dashboard
-
-These are separate workspace steps. The bundle deploys the job and pipeline.
-
-1. Create the `dataquest_analysts` account group. A grant administrator can run [03_unity_catalog_governance](setup/03_unity_catalog_governance.ipynb). It targets `dataquest_dev` explicitly. Verify grants and test access as a non-admin analyst.
-2. Add the three Gold views to the dashboard. Use two population counters and a searchable best-year table. Apply sector and measure filters only to that table.
-3. Show a year-ordered detail table and separate trend charts for hours and population. Label the annualized rate and leave the 2020 gap visible. Manage dashboard sharing separately.
+[Repeat the tests](PROCESS.md#repeat-the-tests) · [Monitor and recover a run](PROCESS.md#operations) · [Capture the results](screenshots/)

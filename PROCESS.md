@@ -108,7 +108,7 @@ Raw files use `/Volumes/<catalog>/raw/landing/<source>/<hash>/<filename>`.
 | Layer | What it does | What it checks |
 | --- | --- | --- |
 | Bronze | Auto Loader reads immutable versions into ten streaming tables and retains file identity. | Explicit schemas and required keys. The seven [reference loaders](pipelines/dataquest_medallion_pipeline/transformations/bronze_reference.py) also check rescued data. |
-| Silver | Builds three dimensions and two facts. BLS values use signed `DECIMAL(18,6)`. Population uses `BIGINT`. | Nonempty, unique series snapshot. Unique fact keys, positive whole population counts and matching series and periods. Left joins expose unknown codes for rejection. |
+| Silver | Builds three dimensions and two facts. BLS values use signed `DECIMAL(18,6)`. Population uses `BIGINT`. | The pipeline requires a nonempty snapshot with unique series IDs, unique fact keys and positive whole population counts. It rejects observations with unknown series or periods. The [manual Silver check](tests/04_silver_validation.ipynb) reports missing sector, measure, duration, worker class and seasonality labels. |
 | Gold | Publishes three Spark SQL materialized views. | Six distinct population years in six rows, meaningful series labels and non-null years and values in manufacturing rows. |
 
 A failed expectation can stop an affected update. Other tables may already have refreshed. Check all three outputs before release. Valid rows alone cannot prove a source file was complete.
@@ -140,7 +140,7 @@ The [PySpark alternative](tests/05_gold_pyspark_validation.ipynb) implements all
 
 ### 1. US population
 
-I used `STDDEV_POP` because the six estimates cover the entire requested interval, 2013–2018. The mean was **322,069,808** people and the standard deviation was **3,796,119.94**.
+The six annual estimates for 2013–2018 averaged **322,069,808** people. Gold uses `STDDEV_POP` because the six years cover the full requested interval. With a divisor of six, the standard deviation is **3,796,119.94**. For comparison, `STDDEV_SAMP` uses five as the divisor and gives **4,158,441.04**.
 
 ### 2. Best year for every series
 
@@ -168,7 +168,7 @@ I left joined US population by year. All **39** Q1 observations from 1988–2026
 | Monitor the run | The configured contact gets failure emails. Inspect task logs, the ingestion audit and pipeline expectations. The printed ingestion UUID differs from the Lakeflow run ID. |
 | Check freshness | Confirm the latest successful source check and both task outcomes. A newer manifest entry alone cannot establish that Gold refreshed. |
 | Release results | Compare coverage and all three views with the previous successful release. Hold distribution if a discrepancy remains unexplained. |
-| Agree on recurring delivery | The client should name an operator and agree on a refresh schedule with analysts. Add the schedule to [job.yml](resources/job.yml) and redeploy. Triggering on the manifest risks a loop because each run updates it. |
+| Schedule future runs | The job runs on demand. If analysts need a weekday refresh, agree on an owner, time and time zone, then add the schedule to [job.yml](resources/job.yml) and redeploy. Schedule the full job so ingestion runs first. A manifest trigger could restart the job after its own writes. |
 
 ### Recovery
 
